@@ -1,0 +1,85 @@
+name: Publish full downloads
+
+# Nightly, after the Worker rolls up the current month's raw tarball (06:45 UTC),
+# publish two single-file downloads per utility:
+#   https://data.bunkum.us/raw/{dte,consumers}/{dte,ce}-all.tar.gz   every raw snapshot
+#   https://data.bunkum.us/clean/{dte,consumers}_outages.db.zip      the clean database
+# The clean database is rebuilt from the raw tarballs and checked against live D1.
+on:
+  schedule:
+    - cron: "37 7 * * *"
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - utility: dte
+            prefix: dte
+          - utility: consumers
+            prefix: ce
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      DB: ${{ matrix.utility }}_outages.db
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: npm ci
+
+      - name: Download raw tarballs
+        run: |
+          mkdir raw
+          for month in $(python -c "
+          import datetime
+          d, end = datetime.date(2023, 7, 1), datetime.date.today()
+          while d <= end:
+              print(d.strftime('%Y-%m'))
+              d = (d + datetime.timedelta(days=32)).replace(day=1)
+          "); do
+            curl -fsS --retry 3 -o "raw/${{ matrix.prefix }}-$month.tar.gz" \
+              "https://data.bunkum.us/raw/${{ matrix.utility }}/${{ matrix.prefix }}-$month.tar.gz"
+          done
+          ls raw | wc -l
+
+      - name: Merge into one raw tarball
+        run: python build/merge_tarballs.py "${{ matrix.prefix }}-all.tar.gz" raw/*.tar.gz
+
+      - name: Rebuild the clean database
+        run: python build/build_clean.py ${{ matrix.utility }} "$DB" raw/*.tar.gz
+
+      - name: Compare with D1
+        run: |
+          last=$(sqlite3 "$DB" "select max(retrieved_at) from snapshot")
+          query="select (select count(*) from snapshot where retrieved_at <= '$last') || ' snapshots, ' ||
+                        (select count(*) from outage where first_seen <= '$last') || ' outages' as n"
+          rebuilt=$(sqlite3 "$DB" "$query")
+          live=$(npx wrangler d1 execute michigan-outages-${{ matrix.utility }} --remote --json \
+                   --command "$query" | jq -r '.[0].results[0].n')
+          echo "through $last: rebuilt $rebuilt; D1 $live"
+          echo "MATCH=$([ "$rebuilt" = "$live" ] && echo yes || echo no)" >> "$GITHUB_ENV"
+
+      - name: Publish
+        run: |
+          npx wrangler r2 object put "michigan-outages/raw/${{ matrix.utility }}/${{ matrix.prefix }}-all.tar.gz" \
+            --file "${{ matrix.prefix }}-all.tar.gz" --content-type application/gzip --remote
+          zip -9 -j "$DB.zip" "$DB"
+          npx wrangler r2 object put "michigan-outages/clean/$DB.zip" --file "$DB.zip" \
+            --content-type application/zip --remote
+
+      - name: Fail if the rebuild and D1 disagree
+        if: env.MATCH != 'yes'
+        run: |
+          echo "::error::The database rebuilt from raw tarballs differs from D1; the Worker and build_clean.py may have drifted."
+          exit 1

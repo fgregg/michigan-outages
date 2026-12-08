@@ -5,11 +5,19 @@ const MIN_ZOOM = 7;
 const MAX_ZOOM = 14;
 const MAX_TILE_REQUESTS = 800; // stay under the Workers subrequest limit
 
-async function getJson(url) {
-  const response = await fetch(url, { headers: { "User-Agent": "michigan-outages-archive" } });
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-  return response.json();
+// A 404 means an empty tile; anything else that fails is retried twice.
+async function getJson(url, attempts = 3) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(url, { headers: { "User-Agent": "michigan-outages-archive" } });
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+      return await response.json();
+    } catch (error) {
+      if (attempt >= attempts) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 5000 * attempt));
+    }
+  }
 }
 
 export function decodePolyline(encoded) {
@@ -98,9 +106,17 @@ export async function scrapeKubra(instanceId, viewId) {
   return outages;
 }
 
-// Consumers Energy: one ArcGIS query for every outage polygon.
-export async function scrapeConsumers(url) {
-  const response = await fetch(url, { headers: { "User-Agent": "michigan-outages-archive" } });
-  if (!response.ok) throw new Error(`Consumers: HTTP ${response.status}`);
-  return response.text(); // stored verbatim; may be an ArcGIS error document
+// Consumers Energy: one ArcGIS query for every outage polygon. The server now and then
+// answers 200 with an empty body, so retry anything that isn't a FeatureCollection.
+// The last answer is returned verbatim either way (the archive keeps what was served).
+export async function scrapeConsumers(url, attempts = 3) {
+  let text = "";
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const response = await fetch(url, { headers: { "User-Agent": "michigan-outages-archive" } });
+    text = await response.text();
+    if (response.ok && text.startsWith('{"type":"FeatureCollection"')) return text;
+    console.log(`Consumers attempt ${attempt}: HTTP ${response.status}, ${text.length} bytes`);
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, 20000));
+  }
+  return text;
 }

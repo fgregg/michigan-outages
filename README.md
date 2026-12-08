@@ -9,6 +9,13 @@ scrapers (fgregg/dte-outages, fgregg/consumer-energy-outages) and moved here.
 
 ## Data
 
+**Downloads**, one file each, refreshed nightly:
+
+| | DTE | Consumers Energy |
+|---|---|---|
+| Every raw snapshot (tar.gz) | [dte-all.tar.gz](https://data.bunkum.us/raw/dte/dte-all.tar.gz) (100 MB) | [ce-all.tar.gz](https://data.bunkum.us/raw/consumers/ce-all.tar.gz) (114 MB) |
+| Clean database (SQLite, zipped) | [dte_outages.db.zip](https://data.bunkum.us/clean/dte_outages.db.zip) (86 MB) | [consumers_outages.db.zip](https://data.bunkum.us/clean/consumers_outages.db.zip) (59 MB) |
+
 **Raw snapshots** (the source of truth). Every scrape, byte for byte as the utility
 served it, one tarball per month:
 
@@ -56,6 +63,10 @@ How snapshots are matched to outages:
 * `src/clean.js`: applies one snapshot to the clean database
 * `src/archive.js`: snapshot objects in R2 and the monthly tarballs
 * `src/index.js`: crons, API and admin routes
+* `build/merge_tarballs.py`: merges the monthly tarballs into the all-snapshots one
+* `.github/workflows/publish-downloads.yml`: nightly, publishes the single-file
+  downloads, rebuilding the clean database from the raw tarballs and checking it
+  against D1 (needs secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`)
 * `build/build_clean.py`: rebuilds a clean database from the raw tarballs, by the
   same rules as `src/clean.js`. To change the rules, change both, rebuild, and reload
   D1. A parity test (Worker ingest vs. Python rebuild on a month of storm data) agreed

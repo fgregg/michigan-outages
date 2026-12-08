@@ -145,6 +145,8 @@ export default {
     return json({
       about: "Hourly archive of DTE and Consumers Energy outage maps",
       raw_files: "https://data.bunkum.us/raw/{dte|consumers}/{dte|ce}-YYYY-MM.tar.gz",
+      all_raw_files: "https://data.bunkum.us/raw/{dte|consumers}/{dte|ce}-all.tar.gz",
+      clean_database: "https://data.bunkum.us/clean/{dte|consumers}_outages.db.zip",
       latest: "https://data.bunkum.us/latest/{dte|consumers}.json",
       endpoints: ["/{utility}/history", "/{utility}/at?t=ISO-8601", "/{utility}/outages/{id}"],
     });
