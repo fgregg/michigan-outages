@@ -1,0 +1,23 @@
+{
+  "name": "michigan-outages",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  "triggers": {
+    // hourly scrape, off the top of the hour; nightly tarball roll-up at 06:45 UTC
+    "crons": ["17 * * * *", "45 6 * * *"]
+  },
+  "limits": { "cpu_ms": 300000 },
+  "routes": [{ "pattern": "outages.bunkum.us", "custom_domain": true }],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "michigan-outages" }],
+  "d1_databases": [
+    { "binding": "DTE_DB", "database_name": "michigan-outages-dte", "database_id": "e14a86f2-03aa-4ede-9af9-eaac4916488d" },
+    { "binding": "CONSUMERS_DB", "database_name": "michigan-outages-consumers", "database_id": "97dc234b-dfb8-4243-b8ea-cb30d0d0ff81" }
+  ],
+  "vars": {
+    "KUBRA_INSTANCE_ID": "4fbb3ad3-e01d-4d71-9575-d453769c1171",
+    "KUBRA_VIEW_ID": "8ed2824a-bd92-474e-a7c4-848b812b7f9b",
+    "CONSUMERS_URL": "https://www.consumersenergy.com/arcgispublic/rest/services/CEOutageMap/MapServer/2/query?where=1%3D1&outFields=*&returnGeometry=true&geometryPrecision=3&outSR=4326&f=geojson"
+  }
+  // secret: ADMIN_TOKEN (wrangler secret put ADMIN_TOKEN)
+}
