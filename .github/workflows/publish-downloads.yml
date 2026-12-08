@@ -26,6 +26,10 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       DB: ${{ matrix.utility }}_outages.db
     steps:
+      - name: Check credentials
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Secret CLOUDFLARE_API_TOKEN is empty (needs Workers R2 Storage: Edit and D1: Read)"; exit 1; }
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
