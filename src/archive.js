@@ -2,12 +2,18 @@
 //   raw/{utility}/{YYYY-MM}/{prefix}_{YYYYMMDDHHMMSS}.json   one object per scrape, as served
 //   raw/{utility}/{prefix}-{YYYY-MM}.tar.gz                   that month rolled into one tarball
 //   latest/{utility}.json                                    the most recent scrape
+//   stats/{utility}/{YYYY-MM}/{prefix}_stats_{stamp}.json    published summary statistics (src/stats.js)
+//   stats/{utility}/{prefix}-stats-{YYYY-MM}.tar.gz          rolled up the same way
 
 export const PREFIX = { dte: "dte", consumers: "ce" };
 
-export function snapshotKey(utility, date) {
+// kind "raw" (outage snapshots) or "stats"
+const TAG = { raw: "", stats: "_stats" };
+const TARBALL_TAG = { raw: "", stats: "-stats" };
+
+export function snapshotKey(utility, date, kind = "raw") {
   const stamp = date.toISOString().replace(/[-:T]/g, "").slice(0, 14);
-  return `raw/${utility}/${stamp.slice(0, 4)}-${stamp.slice(4, 6)}/${PREFIX[utility]}_${stamp}.json`;
+  return `${kind}/${utility}/${stamp.slice(0, 4)}-${stamp.slice(4, 6)}/${PREFIX[utility]}${TAG[kind]}_${stamp}.json`;
 }
 
 export function stampToDate(name) {
@@ -50,11 +56,11 @@ function tarHeader(name, size, mtime) {
 
 const PART_SIZE = 8 * 1024 * 1024; // R2 multipart parts must be at least 5 MiB, except the last
 
-// Roll one month's snapshot objects into raw/{utility}/{prefix}-{month}.tar.gz.
-export async function rollUpMonth(bucket, utility, month) {
-  const keys = await listAll(bucket, `raw/${utility}/${month}/`);
-  if (!keys.length) return { month, files: 0 };
-  const target = `raw/${utility}/${PREFIX[utility]}-${month}.tar.gz`;
+// Roll one month's snapshot objects into {kind}/{utility}/{prefix}[-stats]-{month}.tar.gz.
+export async function rollUpMonth(bucket, utility, month, kind = "raw") {
+  const keys = await listAll(bucket, `${kind}/${utility}/${month}/`);
+  if (!keys.length) return { kind, month, files: 0 };
+  const target = `${kind}/${utility}/${PREFIX[utility]}${TARBALL_TAG[kind]}-${month}.tar.gz`;
   const upload = await bucket.createMultipartUpload(target, { httpMetadata: { contentType: "application/gzip" } });
 
   const gzip = new CompressionStream("gzip");
@@ -96,5 +102,5 @@ export async function rollUpMonth(bucket, utility, month) {
     await upload.abort();
     throw error;
   }
-  return { month, files: keys.length, target };
+  return { kind, month, files: keys.length, target };
 }

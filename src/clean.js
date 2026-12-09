@@ -45,7 +45,7 @@ function km(a, b) {
   return Math.hypot(dx, dy);
 }
 
-function chunks(rows, size = CHUNK) {
+export function chunks(rows, size = CHUNK) {
   const out = [];
   for (let i = 0; i < rows.length; i += size) out.push(rows.slice(i, i + size));
   return out;
@@ -56,7 +56,7 @@ async function sha1(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const jsonInsert = (db, table, columns, rows) =>
+export const jsonInsert = (db, table, columns, rows) =>
   db.prepare(`INSERT INTO ${table} (${columns.join(", ")})
               SELECT ${columns.map((c) => `json_extract(value, '$.${c}')`).join(", ")} FROM json_each(?)`)
     .bind(JSON.stringify(rows));

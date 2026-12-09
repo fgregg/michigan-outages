@@ -3,6 +3,7 @@
 import { scrapeKubra, scrapeConsumers } from "./scrape.js";
 import { applySnapshot, isoSeconds, STATE_COLUMNS } from "./clean.js";
 import { PREFIX, snapshotKey, stampToDate, rollUpMonth } from "./archive.js";
+import { fetchStats, applyStats, fetchConsumersBoundaries, DTE_COLUMNS, AREA_COLUMNS } from "./stats.js";
 
 const UTILITIES = ["dte", "consumers"];
 const HOURLY = "17 * * * *";
@@ -35,6 +36,25 @@ async function scrapeOne(env, utility) {
   return result;
 }
 
+// Published summary statistics: raw to stats/..., rows to the stats tables.
+async function ingestStats(env, utility, date, raw) {
+  const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+  await env.BUCKET.put(snapshotKey(utility, date, "stats"), text, { httpMetadata: { contentType: "application/json" } });
+  return applyStats(database(env, utility), utility, isoSeconds(date), typeof raw === "string" ? JSON.parse(raw) : raw);
+}
+
+async function statsOne(env, utility) {
+  const date = new Date();
+  date.setUTCMilliseconds(0);
+  const raw = await fetchStats(env, utility);
+  const result = await ingestStats(env, utility, date, raw);
+  await env.BUCKET.put(`latest/${utility}-stats.json`, JSON.stringify(raw), {
+    httpMetadata: { contentType: "application/json", cacheControl: "max-age=300" },
+    customMetadata: { retrieved_at: isoSeconds(date) },
+  });
+  return result;
+}
+
 const monthOf = (date) => date.toISOString().slice(0, 7);
 
 async function nightly(env) {
@@ -42,7 +62,19 @@ async function nightly(env) {
   const months = [monthOf(now)];
   if (now.getUTCDate() <= 2) months.push(monthOf(new Date(now - 3 * 86400e3))); // finalize last month
   const results = [];
-  for (const utility of UTILITIES) for (const month of months) results.push(await rollUpMonth(env.BUCKET, utility, month));
+  for (const utility of UTILITIES) for (const month of months) {
+    results.push(await rollUpMonth(env.BUCKET, utility, month));
+    results.push(await rollUpMonth(env.BUCKET, utility, month, "stats"));
+  }
+  try {
+    const boundaries = await fetchConsumersBoundaries();
+    for (const [level, geojson] of Object.entries(boundaries))
+      await env.BUCKET.put(`stats/consumers/boundaries-${level}.geojson`, JSON.stringify(geojson),
+        { httpMetadata: { contentType: "application/geo+json" } });
+    results.push({ boundaries: Object.keys(boundaries) });
+  } catch (error) {
+    results.push({ boundaries: String(error) });
+  }
   return results;
 }
 
@@ -97,6 +129,27 @@ async function api(request, env, utility, rest) {
     return json({ snapshot, outages: parsePolygons(results) }, 200, live ? 300 : 86400);
   }
 
+  // GET /{utility}/stats?since=ISO&until=ISO[&level=district|county|town]  -> published summary statistics
+  if (rest === "stats") {
+    const until = url.searchParams.get("until") ? new Date(url.searchParams.get("until")) : new Date();
+    const since = url.searchParams.get("since") ? new Date(url.searchParams.get("since"))
+      : new Date(until - 30 * 86400e3);
+    if (isNaN(since) || isNaN(until)) return json({ error: "bad since or until" }, 400);
+    if (utility === "dte") {
+      const columns = ["retrieved_at", ...DTE_COLUMNS];
+      const rows = await db.prepare(`SELECT ${columns.join(", ")} FROM dte_summary
+        WHERE retrieved_at BETWEEN ? AND ? ORDER BY retrieved_at`).bind(isoSeconds(since), isoSeconds(until)).raw();
+      return json({ columns, rows });
+    }
+    const level = url.searchParams.get("level") ?? "district";
+    if (!["district", "county", "town"].includes(level)) return json({ error: "bad level" }, 400);
+    const columns = ["name", "first_seen", "last_seen", ...AREA_COLUMNS];
+    const rows = await db.prepare(`SELECT ${columns.join(", ")} FROM area_stats
+      WHERE level = ? AND last_seen >= ? AND first_seen <= ? ORDER BY first_seen, name`)
+      .bind(level, isoSeconds(since), isoSeconds(until)).raw();
+    return json({ level, columns, rows, boundaries: `https://data.bunkum.us/stats/consumers/boundaries-${level}.geojson` });
+  }
+
   // GET /{utility}/outages/{id}  -> one outage and every state it went through
   const m = rest.match(/^outages\/(\d+)$/);
   if (m) {
@@ -110,7 +163,8 @@ async function api(request, env, utility, rest) {
 }
 
 // POST /admin/ingest/{utility}/{filename}  body: the raw snapshot, as saved by the old scrapers
-// POST /admin/rollup/{utility}/{YYYY-MM}
+// POST /admin/rollup/{utility}/{YYYY-MM}[?kind=stats]
+// POST /admin/stats/{utility}  scrape the summary statistics now
 async function admin(request, env, path) {
   if (!env.ADMIN_TOKEN || request.headers.get("Authorization") !== `Bearer ${env.ADMIN_TOKEN}`)
     return json({ error: "unauthorized" }, 401, 0);
@@ -121,15 +175,20 @@ async function admin(request, env, path) {
     return json(await ingest(env, m[1], date, await request.text()), 200, 0);
   }
   m = path.match(/^admin\/rollup\/(dte|consumers)\/(\d{4}-\d{2})$/);
-  if (m && request.method === "POST") return json(await rollUpMonth(env.BUCKET, m[1], m[2]), 200, 0);
+  if (m && request.method === "POST")
+    return json(await rollUpMonth(env.BUCKET, m[1], m[2], new URL(request.url).searchParams.get("kind") === "stats" ? "stats" : "raw"), 200, 0);
+  m = path.match(/^admin\/stats\/(dte|consumers)$/);
+  if (m && request.method === "POST") return json(await statsOne(env, m[1]), 200, 0);
   return json({ error: "not found" }, 404, 0);
 }
 
 export default {
   async scheduled(controller, env, ctx) {
     if (controller.cron === HOURLY) {
-      const results = await Promise.allSettled(UTILITIES.map((u) => scrapeOne(env, u)));
-      results.forEach((r, i) => console.log(UTILITIES[i], r.status, JSON.stringify(r.value ?? String(r.reason))));
+      const jobs = [...UTILITIES.map((u) => [u, () => scrapeOne(env, u)]),
+        ...UTILITIES.map((u) => [`${u} stats`, () => statsOne(env, u)])];
+      const results = await Promise.allSettled(jobs.map(([, job]) => job()));
+      results.forEach((r, i) => console.log(jobs[i][0], r.status, JSON.stringify(r.value ?? String(r.reason))));
       if (results.some((r) => r.status === "rejected")) throw new Error("a scrape failed");
     } else {
       console.log(JSON.stringify(await nightly(env)));
@@ -148,7 +207,12 @@ export default {
       all_raw_files: "https://data.bunkum.us/raw/{dte|consumers}/{dte|ce}-all.tar.gz",
       clean_database: "https://data.bunkum.us/clean/{dte|consumers}_outages.db.zip",
       latest: "https://data.bunkum.us/latest/{dte|consumers}.json",
-      endpoints: ["/{utility}/history", "/{utility}/at?t=ISO-8601", "/{utility}/outages/{id}"],
+      stats_files: "https://data.bunkum.us/stats/{dte|consumers}/{dte|ce}-stats-YYYY-MM.tar.gz",
+      all_stats_files: "https://data.bunkum.us/stats/{dte|consumers}/{dte|ce}-stats-all.tar.gz",
+      latest_stats: "https://data.bunkum.us/latest/{dte|consumers}-stats.json",
+      consumers_boundaries: "https://data.bunkum.us/stats/consumers/boundaries-{district|county|town}.geojson",
+      endpoints: ["/{utility}/history", "/{utility}/at?t=ISO-8601", "/{utility}/outages/{id}",
+        "/{utility}/stats?since=ISO-8601&until=ISO-8601 (consumers: &level=district|county|town)"],
     });
   },
 };

@@ -4,7 +4,9 @@ name: Publish full downloads
 # publish two single-file downloads per utility:
 #   https://data.bunkum.us/raw/{dte,consumers}/{dte,ce}-all.tar.gz   every raw snapshot
 #   https://data.bunkum.us/clean/{dte,consumers}_outages.db.zip      the clean database
-# The clean database is rebuilt from the raw tarballs and checked against live D1.
+#   https://data.bunkum.us/stats/{dte,consumers}/{dte,ce}-stats-all.tar.gz   every summary-statistics file
+# The clean database (outages plus summary statistics) is rebuilt from the tarballs
+# and checked against live D1.
 on:
   schedule:
     - cron: "37 7 * * *"
@@ -57,11 +59,32 @@ jobs:
           done
           ls raw | wc -l
 
+      - name: Download summary-statistics tarballs
+        run: |
+          mkdir stats
+          for month in $(python -c "
+          import datetime
+          d, end = datetime.date(2026, 12, 1), datetime.date.today()
+          while d <= end:
+              print(d.strftime('%Y-%m'))
+              d = (d + datetime.timedelta(days=32)).replace(day=1)
+          "); do
+            curl -fsS --retry 3 -o "stats/${{ matrix.prefix }}-stats-$month.tar.gz" \
+              "https://data.bunkum.us/stats/${{ matrix.utility }}/${{ matrix.prefix }}-stats-$month.tar.gz" ||
+              echo "no stats tarball for $month"
+          done
+          ls stats | wc -l
+
       - name: Merge into one raw tarball
         run: python build/merge_tarballs.py "${{ matrix.prefix }}-all.tar.gz" raw/*.tar.gz
 
+      - name: Merge into one stats tarball
+        run: python build/merge_tarballs.py "${{ matrix.prefix }}-stats-all.tar.gz" stats/*.tar.gz
+
       - name: Rebuild the clean database
-        run: python build/build_clean.py ${{ matrix.utility }} "$DB" raw/*.tar.gz
+        run: |
+          python build/build_clean.py ${{ matrix.utility }} "$DB" raw/*.tar.gz
+          python build/build_stats.py ${{ matrix.utility }} "$DB" stats/*.tar.gz
 
       - name: Compare with D1
         run: |
@@ -72,12 +95,20 @@ jobs:
           live=$(npx wrangler d1 execute michigan-outages-${{ matrix.utility }} --remote --json \
                    --command "$query" | jq -r '.[0].results[0].n')
           echo "through $last: rebuilt $rebuilt; D1 $live"
-          echo "MATCH=$([ "$rebuilt" = "$live" ] && echo yes || echo no)" >> "$GITHUB_ENV"
+          slast=$(sqlite3 "$DB" "select coalesce(max(retrieved_at), '') from stats_snapshot")
+          squery="select (select count(*) from stats_snapshot where retrieved_at <= '$slast') || ' stats snapshots' as n"
+          srebuilt=$(sqlite3 "$DB" "$squery")
+          slive=$(npx wrangler d1 execute michigan-outages-${{ matrix.utility }} --remote --json \
+                    --command "$squery" | jq -r '.[0].results[0].n')
+          echo "stats through $slast: rebuilt $srebuilt; D1 $slive"
+          echo "MATCH=$([ "$rebuilt" = "$live" ] && [ "$srebuilt" = "$slive" ] && echo yes || echo no)" >> "$GITHUB_ENV"
 
       - name: Publish
         run: |
           npx wrangler r2 object put "michigan-outages/raw/${{ matrix.utility }}/${{ matrix.prefix }}-all.tar.gz" \
             --file "${{ matrix.prefix }}-all.tar.gz" --content-type application/gzip --remote
+          npx wrangler r2 object put "michigan-outages/stats/${{ matrix.utility }}/${{ matrix.prefix }}-stats-all.tar.gz" \
+            --file "${{ matrix.prefix }}-stats-all.tar.gz" --content-type application/gzip --remote
           zip -9 -j "$DB.zip" "$DB"
           npx wrangler r2 object put "michigan-outages/clean/$DB.zip" --file "$DB.zip" \
             --content-type application/zip --remote
